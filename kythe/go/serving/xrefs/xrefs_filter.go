@@ -33,7 +33,7 @@ import (
 	xpb "kythe.io/kythe/proto/xref_go_proto"
 )
 
-func compileCorpusPathFilters(fs *xpb.CorpusPathFilters, pr PathResolver) (*corpusPathFilter, error) {
+func compileCorpusPathFilters(fs *xpb.CorpusPathFilters, pr PathResolver, regexpTrigramBudgetBytes int) (*corpusPathFilter, error) {
 	if len(fs.GetFilter()) == 0 {
 		return nil, nil
 	}
@@ -41,6 +41,7 @@ func compileCorpusPathFilters(fs *xpb.CorpusPathFilters, pr PathResolver) (*corp
 		pr = DefaultResolvePath
 	}
 	f := &corpusPathFilter{}
+	budget := regexpTrigramBudgetBytes
 	for _, filter := range fs.GetFilter() {
 		p, err := compileCorpusPathFilter(filter, pr)
 		if err != nil {
@@ -49,19 +50,19 @@ func compileCorpusPathFilters(fs *xpb.CorpusPathFilters, pr PathResolver) (*corp
 		f.pattern = append(f.pattern, p)
 
 		if filter.GetType() == xpb.CorpusPathFilter_INCLUDE_ONLY {
-			f.corpusQuery, err = appendQuery(f.corpusQuery, filter.GetCorpus())
+			f.corpusQuery, err = appendQuery(f.corpusQuery, filter.GetCorpus(), &budget)
 			if err != nil {
 				return nil, err
 			}
-			f.rootQuery, err = appendQuery(f.rootQuery, filter.GetRoot())
+			f.rootQuery, err = appendQuery(f.rootQuery, filter.GetRoot(), &budget)
 			if err != nil {
 				return nil, err
 			}
-			f.pathQuery, err = appendQuery(f.pathQuery, filter.GetPath())
+			f.pathQuery, err = appendQuery(f.pathQuery, filter.GetPath(), &budget)
 			if err != nil {
 				return nil, err
 			}
-			f.resolvedPathQuery, err = appendQuery(f.resolvedPathQuery, filter.GetResolvedPath())
+			f.resolvedPathQuery, err = appendQuery(f.resolvedPathQuery, filter.GetResolvedPath(), &budget)
 			if err != nil {
 				return nil, err
 			}
@@ -70,10 +71,14 @@ func compileCorpusPathFilters(fs *xpb.CorpusPathFilters, pr PathResolver) (*corp
 	return f, nil
 }
 
-func appendQuery(qs []*index.Query, pattern string) ([]*index.Query, error) {
+func appendQuery(qs []*index.Query, pattern string, budget *int) ([]*index.Query, error) {
 	if pattern == "" {
 		return qs, nil
 	}
+	if len(pattern) > *budget {
+		return qs, nil
+	}
+	*budget -= len(pattern)
 	c, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		return nil, err

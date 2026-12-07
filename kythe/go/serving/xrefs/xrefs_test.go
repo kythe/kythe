@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/quick"
 
@@ -1227,6 +1228,43 @@ func TestCrossReferencesNone(t *testing.T) {
 
 	if len(reply.CrossReferences) > 0 || len(reply.Nodes) > 0 {
 		t.Fatalf("Expected empty CrossReferencesReply; found %v", reply)
+	}
+}
+
+func TestCrossReferencesOverRegexpTrigramBudget(t *testing.T) {
+	st := tbl.Construct(t)
+	ticket := "kythe://someCorpus?lang=otpl#signature"
+	overBudget := strings.Repeat("a", defaultRegexpTrigramBudgetBytes+1)
+
+	// An over-budget pattern that matches nothing is still served (without the
+	// trigram page-pruning optimization) and still filters out every result.
+	reply, err := st.CrossReferences(ctx, &xpb.CrossReferencesRequest{
+		Ticket:        []string{ticket},
+		ReferenceKind: xpb.CrossReferencesRequest_ALL_REFERENCES,
+		CorpusPathFilters: &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{{
+			Type: xpb.CorpusPathFilter_INCLUDE_ONLY,
+			Path: overBudget,
+		}}},
+	})
+	testutil.Fatalf(t, "CrossReferences with over-budget corpus_path_filters: %v", err)
+	if len(reply.CrossReferences) > 0 {
+		t.Fatalf("Expected empty CrossReferencesReply; found %v", reply)
+	}
+
+	// An over-budget pattern that matches one of the two references still lets
+	// exactly that reference through.
+	reply, err = st.CrossReferences(ctx, &xpb.CrossReferencesRequest{
+		Ticket:        []string{ticket},
+		ReferenceKind: xpb.CrossReferencesRequest_ALL_REFERENCES,
+		CorpusPathFilters: &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{{
+			Type: xpb.CorpusPathFilter_INCLUDE_ONLY,
+			Path: "^/a/path$|" + overBudget,
+		}}},
+	})
+	testutil.Fatalf(t, "CrossReferences with over-budget matching corpus_path_filters: %v", err)
+	refs := reply.GetCrossReferences()[ticket].GetReference()
+	if len(refs) != 1 || refs[0].GetAnchor().GetParent() != "kythe://c?path=/a/path" {
+		t.Fatalf("Expected exactly the /a/path reference; found %v", refs)
 	}
 }
 
@@ -3314,7 +3352,7 @@ func TestPageSearchIndex(t *testing.T) {
 	for i, test := range tests {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			t.Logf("CorpusPathFilters: %s", test.Filter)
-			filter, err := compileCorpusPathFilters(test.Filter, nil)
+			filter, err := compileCorpusPathFilters(test.Filter, nil, testRegexpTrigramBudget)
 			testutil.Fatalf(t, "compileCorpusPathFilters: %v", err)
 			found := filter.PageSet(set)
 
@@ -3373,7 +3411,7 @@ func TestCorpusPathFilters(t *testing.T) {
 
 	for i, test := range tests {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			f, err := compileCorpusPathFilters(test.filters, nil)
+			f, err := compileCorpusPathFilters(test.filters, nil, testRegexpTrigramBudget)
 			testutil.Fatalf(t, "Error: %v", err)
 
 			for _, include := range test.includes {
@@ -3385,6 +3423,81 @@ func TestCorpusPathFilters(t *testing.T) {
 				if f.AllowTicket(exclude) {
 					t.Errorf("Expected %q to be excluded but it wasn't", exclude)
 				}
+			}
+		})
+	}
+}
+
+// testRegexpTrigramBudget is a budget large enough that no test pattern skips
+// its trigram query unless the test is specifically exercising the budget.
+const testRegexpTrigramBudget = 1 << 20
+
+// TestRegexpTrigramBudget checks that patterns past the per-request
+// index.RegexpQuery byte budget still compile (for regexp filtering) but do
+// not produce a trigram query.
+func TestRegexpTrigramBudget(t *testing.T) {
+	// The budget and patterns are deliberately tiny (~0.1 KiB) compared to the
+	// 128 KiB production default so that the arithmetic below is obvious.
+	const budget = 100 // bytes
+
+	half := strings.Repeat("a", 50)        // 50 bytes: two fit exactly in the budget.
+	overBudget := strings.Repeat("a", 101) // 101 bytes: never fits.
+
+	tests := []struct {
+		name    string
+		budget  int
+		filters *xpb.CorpusPathFilters
+		// Expected number of trigram queries built per field.
+		wantCorpus, wantPath int
+		// A ticket that the compiled regexps must still allow.
+		allowed string
+	}{
+		{"pattern_within_budget_builds_query", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half}}}, 0, 1, cps("kythe", "", half)},
+		{"pattern_over_budget_skips_query", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: overBudget}}}, 0, 0, cps("kythe", "", overBudget)},
+		{"two_patterns_exactly_filling_budget_both_build", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half},
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half}}}, 0, 2, cps("kythe", "", half)},
+		{"pattern_after_budget_exhausted_is_skipped", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half},
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half},
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: "kythe"}}}, 0, 2, cps("kythe", "", half+"kythe")},
+		{"skipped_pattern_does_not_consume_budget", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: overBudget},
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half}}}, 0, 1, cps("kythe", "", overBudget)},
+		{"corpus_and_path_fields_share_budget", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Corpus: half, Path: half},
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: "kythe"}}}, 1, 1, cps(half, "", half+"kythe")},
+		{"exclude_filter_neither_builds_query_nor_consumes_budget", budget, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_EXCLUDE, Path: overBudget},
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: half}}}, 0, 1, cps("kythe", "", half)},
+		{"zero_budget_builds_no_queries", 0, &xpb.CorpusPathFilters{Filter: []*xpb.CorpusPathFilter{
+			{Type: xpb.CorpusPathFilter_INCLUDE_ONLY, Path: "kythe"}}}, 0, 0, cps("kythe", "", "kythe")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f, err := compileCorpusPathFilters(test.filters, nil, test.budget)
+			if err != nil {
+				t.Fatalf("compileCorpusPathFilters: unexpected error: %v", err)
+			}
+			if got := len(f.corpusQuery); got != test.wantCorpus {
+				t.Errorf("len(corpusQuery) = %d; want %d", got, test.wantCorpus)
+			}
+			if got := len(f.pathQuery); got != test.wantPath {
+				t.Errorf("len(pathQuery) = %d; want %d", got, test.wantPath)
+			}
+			// Regexp filtering must still apply, in both directions, even when the
+			// trigram query is skipped.
+			if got := len(f.pattern); got != len(test.filters.GetFilter()) {
+				t.Errorf("len(pattern) = %d; want %d", got, len(test.filters.GetFilter()))
+			}
+			if excluded := cps("kythe", "", "zzz"); f.AllowTicket(excluded) {
+				t.Errorf("Expected %q to be excluded by the compiled regexps", excluded)
+			}
+			if !f.AllowTicket(test.allowed) {
+				t.Errorf("Expected %q to be allowed by the compiled regexps", test.allowed)
 			}
 		})
 	}
