@@ -297,6 +297,12 @@ const (
 	// CrossReferences page token to prevent excessive memory allocation on
 	// malformed or adversarial tokens.
 	maxDecodedPageTokenBytes = 64 << 10
+
+	// defaultRegexpTrigramBudgetBytes bounds the corpus_path_filters pattern
+	// bytes per request compiled into index.RegexpQuery trigram queries, whose
+	// memory use is ~736x the pattern size. Patterns past the budget skip the
+	// trigram page-pruning query and rely on regexp filtering alone.
+	defaultRegexpTrigramBudgetBytes = 128 << 10
 )
 
 type nodeConverter struct {
@@ -709,7 +715,7 @@ func (t *Table) CrossReferences(ctx context.Context, req *xpb.CrossReferencesReq
 		}
 	}
 
-	filter, err := compileCorpusPathFilters(req.GetCorpusPathFilters(), t.ResolvePath)
+	filter, err := compileCorpusPathFilters(req.GetCorpusPathFilters(), t.ResolvePath, defaultRegexpTrigramBudgetBytes)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid corpus_path_filters %s: %v", strings.ReplaceAll(req.GetCorpusPathFilters().String(), "\n", " "), err)
 	}
