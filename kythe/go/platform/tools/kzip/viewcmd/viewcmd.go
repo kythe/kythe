@@ -116,10 +116,12 @@ func (c *cmd) writeUnit(base string, msg proto.Message) error {
 	}
 	cleanExtractDir, err := filepath.Abs(c.extractDir)
 	if err != nil {
-		return fmt.Errorf("resolving extract directory path: %v", err)
+		return fmt.Errorf("failed to resolve extract directory path: %v", err)
 	}
 	unitName := base + ".unit"
-	if base == "" || !filepath.IsLocal(unitName) || strings.ContainsAny(unitName, `/\`) || strings.ContainsRune(unitName, filepath.Separator) {
+	// filepath.IsLocal allows relative subdirectories (e.g. "sub/dir.unit") and
+	// backslashes on Unix, so reject path separators to keep unit files flat.
+	if base == "" || !filepath.IsLocal(unitName) || strings.ContainsAny(unitName, `/\`) {
 		return fmt.Errorf("unit filename %q is not local to the extraction directory", base)
 	}
 	if err := os.MkdirAll(cleanExtractDir, 0750); err != nil {
