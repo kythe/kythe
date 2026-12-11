@@ -1,4 +1,4 @@
-load("//tools:build_rules/shims.bzl", "go_library")
+load("//tools:build_rules/shims.bzl", "go_library", "go_test")
 
 package(default_visibility = ["//kythe:default_visibility"])
 
@@ -23,5 +23,16 @@ go_library(
         "@org_golang_google_protobuf//proto",
         "@org_golang_x_sync//errgroup",
         "@org_golang_x_sync//semaphore",
+    ],
+)
+
+go_test(
+    name = "viewcmd_test",
+    srcs = ["viewcmd_test.go"],
+    library = ":viewcmd",
+    deps = [
+        "//kythe/proto:analysis_go_proto",
+        "@org_golang_google_protobuf//encoding/protojson",
+        "@org_golang_google_protobuf//proto",
     ],
 )
