@@ -33,7 +33,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const jsonBodyType = "application/json; charset=utf-8"
+const (
+	jsonBodyType = "application/json; charset=utf-8"
+
+	// maxJSONBodySize bounds the number of request-body bytes ReadJSONBody will
+	// buffer into memory before rejecting the request.
+	maxJSONBodySize = 8 << 20 // 8 MiB
+)
 
 // JSONMarshaler is the marshaler used to encode all JSON web requests.
 var JSONMarshaler = Marshaler{
@@ -95,9 +101,15 @@ func Call(server, method string, req, reply proto.Message) error {
 // ReadJSONBody reads the entire body of r and unmarshals it from JSON into msg.
 // If the request body is empty, no error is returned and msg is unchanged.
 func ReadJSONBody(r *http.Request, msg proto.Message) error {
-	rec, err := ioutil.ReadAll(r.Body)
+	if r.ContentLength > maxJSONBodySize {
+		return fmt.Errorf("request body exceeds %d bytes", maxJSONBodySize)
+	}
+	rec, err := ioutil.ReadAll(io.LimitReader(r.Body, maxJSONBodySize+1))
 	if err != nil {
 		return fmt.Errorf("body read error: %v", err)
+	}
+	if len(rec) > maxJSONBodySize {
+		return fmt.Errorf("request body exceeds %d bytes", maxJSONBodySize)
 	}
 	if len(rec) == 0 {
 		return nil
