@@ -29,21 +29,53 @@ import (
 	apb "kythe.io/kythe/proto/analysis_go_proto"
 )
 
-func TestWriteUnitPathTraversal(t *testing.T) {
-	tests := []struct {
+func TestWriteUnit(t *testing.T) {
+	t.Run("valid_filename", func(t *testing.T) {
+		extractDir := filepath.Join(t.TempDir(), "extract")
+		c := &cmd{
+			extractDir: extractDir,
+		}
+
+		want := &apb.CompilationUnit{
+			OutputKey:        "out.o",
+			WorkingDirectory: "/src",
+		}
+
+		if err := c.writeUnit("sample-abc123", want); err != nil {
+			t.Fatalf("writeUnit returned unexpected error: %v", err)
+		}
+
+		unitPath := filepath.Join(extractDir, "sample-abc123.unit")
+		data, err := os.ReadFile(unitPath)
+		if err != nil {
+			t.Fatalf("failed to read unit file %q: %v", unitPath, err)
+		}
+
+		var got apb.CompilationUnit
+		if err := protojson.Unmarshal(data, &got); err != nil {
+			t.Fatalf("protojson.Unmarshal(%q) failed: %v", unitPath, err)
+		}
+		if !proto.Equal(&got, want) {
+			t.Fatalf("unit proto mismatch: got %v, want %v", &got, want)
+		}
+	})
+}
+
+func TestWriteUnitErrors(t *testing.T) {
+	pathTests := []struct {
 		name string
 		base string
 	}{
 		{
-			name: "relative parent traversal",
+			name: "relative_parent_traversal",
 			base: "../escape",
 		},
 		{
-			name: "nested parent traversal",
+			name: "nested_parent_traversal",
 			base: "../../etc/passwd",
 		},
 		{
-			name: "leading slash",
+			name: "leading_slash",
 			base: "/leading-slash",
 		},
 		{
@@ -51,24 +83,24 @@ func TestWriteUnitPathTraversal(t *testing.T) {
 			base: "sub/dir",
 		},
 		{
-			name: "cleanable parent segment",
+			name: "cleanable_parent_segment",
 			base: "sub/../nested",
 		},
 		{
-			name: "dot prefix",
+			name: "dot_prefix",
 			base: "./dot",
 		},
 		{
-			name: "backslash separator",
+			name: "backslash_separator",
 			base: `sub\dir`,
 		},
 		{
-			name: "empty base",
+			name: "empty_base",
 			base: "",
 		},
 	}
 
-	for _, tc := range tests {
+	for _, tc := range pathTests {
 		t.Run(tc.name, func(t *testing.T) {
 			extractDir := filepath.Join(t.TempDir(), "extract")
 			c := &cmd{
@@ -87,68 +119,38 @@ func TestWriteUnitPathTraversal(t *testing.T) {
 			}
 		})
 	}
-}
 
-func TestWriteUnitValid(t *testing.T) {
-	extractDir := filepath.Join(t.TempDir(), "extract")
-	c := &cmd{
-		extractDir: extractDir,
-	}
+	t.Run("symlink_outside_extract_dir", func(t *testing.T) {
+		parentDir := t.TempDir()
+		extractDir := filepath.Join(parentDir, "extract")
+		if err := os.MkdirAll(extractDir, 0750); err != nil {
+			t.Fatalf("MkdirAll(%q) failed: %v", extractDir, err)
+		}
 
-	want := &apb.CompilationUnit{
-		OutputKey:        "out.o",
-		WorkingDirectory: "/src",
-	}
+		outsideTarget := filepath.Join(parentDir, "outside.txt")
+		wantContent := []byte("original")
+		if err := os.WriteFile(outsideTarget, wantContent, 0644); err != nil {
+			t.Fatalf("WriteFile(%q) failed: %v", outsideTarget, err)
+		}
 
-	if err := c.writeUnit("sample-abc123", want); err != nil {
-		t.Fatalf("writeUnit returned unexpected error: %v", err)
-	}
+		linkPath := filepath.Join(extractDir, "linked.unit")
+		if err := os.Symlink(outsideTarget, linkPath); err != nil {
+			t.Fatalf("Symlink(%q, %q) failed: %v", outsideTarget, linkPath, err)
+		}
 
-	unitPath := filepath.Join(extractDir, "sample-abc123.unit")
-	data, err := os.ReadFile(unitPath)
-	if err != nil {
-		t.Fatalf("failed to read unit file %q: %v", unitPath, err)
-	}
+		c := &cmd{
+			extractDir: extractDir,
+		}
+		if err := c.writeUnit("linked", &apb.CompilationUnit{OutputKey: "out.o"}); err == nil {
+			t.Fatalf("writeUnit returned nil error when target path is a symlink outside extractDir")
+		}
 
-	var got apb.CompilationUnit
-	if err := protojson.Unmarshal(data, &got); err != nil {
-		t.Fatalf("protojson.Unmarshal(%q) failed: %v", unitPath, err)
-	}
-	if !proto.Equal(&got, want) {
-		t.Fatalf("unit proto mismatch: got %v, want %v", &got, want)
-	}
-}
-
-func TestWriteUnitSymlinkRejected(t *testing.T) {
-	parentDir := t.TempDir()
-	extractDir := filepath.Join(parentDir, "extract")
-	if err := os.MkdirAll(extractDir, 0750); err != nil {
-		t.Fatalf("MkdirAll(%q) failed: %v", extractDir, err)
-	}
-
-	outsideTarget := filepath.Join(parentDir, "outside.txt")
-	wantContent := []byte("original")
-	if err := os.WriteFile(outsideTarget, wantContent, 0644); err != nil {
-		t.Fatalf("WriteFile(%q) failed: %v", outsideTarget, err)
-	}
-
-	linkPath := filepath.Join(extractDir, "linked.unit")
-	if err := os.Symlink(outsideTarget, linkPath); err != nil {
-		t.Fatalf("Symlink(%q, %q) failed: %v", outsideTarget, linkPath, err)
-	}
-
-	c := &cmd{
-		extractDir: extractDir,
-	}
-	if err := c.writeUnit("linked", &apb.CompilationUnit{OutputKey: "out.o"}); err == nil {
-		t.Fatalf("writeUnit returned nil error when target path is a symlink outside extractDir")
-	}
-
-	gotContent, err := os.ReadFile(outsideTarget)
-	if err != nil {
-		t.Fatalf("ReadFile(%q) failed: %v", outsideTarget, err)
-	}
-	if !bytes.Equal(gotContent, wantContent) {
-		t.Fatalf("external symlink target was modified: got %q, want %q", gotContent, wantContent)
-	}
+		gotContent, err := os.ReadFile(outsideTarget)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) failed: %v", outsideTarget, err)
+		}
+		if !bytes.Equal(gotContent, wantContent) {
+			t.Fatalf("external symlink target was modified: got %q, want %q", gotContent, wantContent)
+		}
+	})
 }
