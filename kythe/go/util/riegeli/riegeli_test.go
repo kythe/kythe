@@ -18,9 +18,11 @@ package riegeli
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"kythe.io/kythe/go/util/compare"
@@ -399,6 +401,188 @@ func TestRecordsMetadata(t *testing.T) {
 		log.Fatal(err)
 	} else if diff := compare.ProtoDiff(found, expected); diff != "" {
 		t.Errorf("Unexpected RecordsMetadata:  (-: found; +: expected)\n%s", diff)
+	}
+}
+
+func TestChunkReaderOversizedDataSize(t *testing.T) {
+	tests := []struct {
+		name     string
+		dataSize uint64
+		trailing []byte
+		wantErr  string
+	}{
+		{
+			name:     "exceeds_limit",
+			dataSize: 1 << 34,
+			wantErr:  "chunk data size",
+		},
+		{
+			name:     "truncated_within_limit",
+			dataSize: maxRiegeliAllocBytes,
+			trailing: make([]byte, 16),
+			wantErr:  "reading chunk data",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			bw := &blockWriter{w: &buf}
+			if _, err := fileSignatureChunk().WriteTo(bw, bw.pos); err != nil {
+				t.Fatalf("writing file signature: %v", err)
+			}
+			var raw [chunkHeaderSize]byte
+			h := chunkHeader{
+				ChunkType:  recordChunkType,
+				DataSize:   tc.dataSize,
+				NumRecords: 1,
+			}
+			h.Marshal(raw[:])
+			if _, err := bw.WriteChunk(append(raw[:], tc.trailing...)); err != nil {
+				t.Fatalf("writing crafted chunk header: %v", err)
+			}
+
+			rd := NewReader(bytes.NewReader(buf.Bytes()))
+			_, err := rd.Next()
+			if err == nil {
+				t.Fatalf("NewReader(%s).Next() = nil error, want error containing %q", tc.name, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("NewReader(%s).Next() error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDecodeRecordChunkSignOverflow(t *testing.T) {
+	var vbuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(vbuf[:], 1<<63)
+	c := &chunk{
+		Header: chunkHeader{ChunkType: recordChunkType, NumRecords: 1},
+		Data:   append([]byte{byte(noCompression)}, vbuf[:n]...),
+	}
+	_, err := decodeRecordChunk(c)
+	if err == nil {
+		t.Fatalf("decodeRecordChunk(1<<63) = nil error, want error")
+	}
+	if !strings.Contains(err.Error(), "not enough data for CompressedSizes") {
+		t.Errorf("decodeRecordChunk(1<<63) error = %q, want substring %q", err.Error(), "not enough data for CompressedSizes")
+	}
+}
+
+func compressZeros(t *testing.T, size int) []byte {
+	t.Helper()
+	comp, err := newCompressor(&WriterOptions{Compression: BrotliCompression(1)})
+	if err != nil {
+		t.Fatalf("newCompressor failed: %v", err)
+	}
+	if _, err := comp.Write(make([]byte, size)); err != nil {
+		t.Fatalf("compressor.Write failed: %v", err)
+	}
+	if err := comp.Close(); err != nil {
+		t.Fatalf("compressor.Close failed: %v", err)
+	}
+	var out bytes.Buffer
+	if _, err := comp.WriteTo(&out); err != nil {
+		t.Fatalf("compressor.WriteTo failed: %v", err)
+	}
+	return out.Bytes()
+}
+
+func TestRecordChunkOversizedNumRecords(t *testing.T) {
+	compSizes := compressZeros(t, maxChunkRecords+1)
+	compVals := compressZeros(t, 0)
+	var compressedData bytes.Buffer
+	compressedData.WriteByte(byte(brotliCompression))
+	var vbuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(vbuf[:], uint64(len(compSizes)))
+	compressedData.Write(vbuf[:n])
+	compressedData.Write(compSizes)
+	compressedData.Write(compVals)
+
+	tests := []struct {
+		name    string
+		chunk   *chunk
+		wantErr string
+	}{
+		{
+			name: "exceeds_max_chunk_records",
+			chunk: &chunk{
+				Header: chunkHeader{
+					ChunkType:       recordChunkType,
+					NumRecords:      1 << 40,
+					DecodedDataSize: 1,
+				},
+				Data: []byte{byte(noCompression), 1, 1, 'a'},
+			},
+			wantErr: "exceeds limit",
+		},
+		{
+			name: "exceeds_sizes_buffer_len",
+			chunk: &chunk{
+				Header: chunkHeader{
+					ChunkType:       recordChunkType,
+					NumRecords:      100,
+					DecodedDataSize: 1,
+				},
+				Data: []byte{byte(noCompression), 1, 1, 'a'},
+			},
+			wantErr: "exceeds record sizes buffer length",
+		},
+		{
+			name: "compressed_zero_varints_exceeds_max_chunk_records",
+			chunk: &chunk{
+				Header: chunkHeader{
+					ChunkType:       recordChunkType,
+					NumRecords:      maxChunkRecords + 1,
+					DecodedDataSize: 0,
+				},
+				Data: compressedData.Bytes(),
+			},
+			wantErr: "exceeds limit",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newRecordChunkReader(tc.chunk)
+			if err == nil {
+				t.Fatalf("newRecordChunkReader(%s) = nil error, want error containing %q", tc.name, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("newRecordChunkReader(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRecordChunkSharedDecompressionBudget(t *testing.T) {
+	const decodedSize = 40 << 20
+	compSizes := compressZeros(t, decodedSize)
+	compVals := compressZeros(t, decodedSize)
+
+	var data bytes.Buffer
+	data.WriteByte(byte(brotliCompression))
+	var vbuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(vbuf[:], uint64(len(compSizes)))
+	data.Write(vbuf[:n])
+	data.Write(compSizes)
+	data.Write(compVals)
+
+	c := &chunk{
+		Header: chunkHeader{
+			ChunkType:       recordChunkType,
+			NumRecords:      1,
+			DecodedDataSize: decodedSize,
+		},
+		Data: data.Bytes(),
+	}
+	_, err := newRecordChunkReader(c)
+	if err == nil {
+		t.Fatalf("newRecordChunkReader(shared budget overflow) = nil error, want error")
+	}
+	if !strings.Contains(err.Error(), "exceeds limit") {
+		t.Errorf("newRecordChunkReader(shared budget overflow) error = %q, want substring %q", err.Error(), "exceeds limit")
 	}
 }
 
