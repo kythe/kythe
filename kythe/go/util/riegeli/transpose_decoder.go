@@ -228,8 +228,9 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	if err != nil {
 		return nil, fmt.Errorf("reading num_states: %v", err)
 	}
-	// Each state encodes at least a 1-byte tag and 1-byte next-state uvarint.
-	if numStates > uint64(hdr.Len())/2 {
+	// A valid state machine has at least one state, and each state encodes at
+	// least a 1-byte tag and 1-byte next-state uvarint.
+	if numStates == 0 || numStates > uint64(hdr.Len())/2 {
 		return nil, fmt.Errorf("invalid num_states %d (remaining header bytes: %d)", numStates, hdr.Len())
 	}
 	machine.states = make([]stateNode, numStates)
@@ -280,6 +281,17 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	//   - Interpret protoSubmessageType tags as delimitedEndOfSubmessageSubtypes
 	//   - Optionally associate each state tag with its subtype
 	//   - Optionally associate each state with a data buffer
+	readStateBuffer := func(state int) (*bytes.Reader, error) {
+		bufferIdx, err := binary.ReadUvarint(hdr)
+		if err != nil {
+			return nil, fmt.Errorf("reading state[%d].buffer_index: %v", state, err)
+		}
+		if bufferIdx >= uint64(len(machine.buffers)) {
+			return nil, fmt.Errorf("invalid state[%d].buffer_index %d (numBuffers: %d)", state, bufferIdx, len(machine.buffers))
+		}
+		return machine.buffers[bufferIdx], nil
+	}
+
 	var subtypeIdx int
 	var hasNonProto bool
 	for state := 0; state < int(numStates); state++ {
@@ -288,11 +300,11 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 		case noOpTag:
 			// nothing
 		case nonProtoTag:
-			bufferIdx, err := binary.ReadUvarint(hdr)
+			buf, err := readStateBuffer(state)
 			if err != nil {
-				return nil, fmt.Errorf("reading state[%d].buffer_index: %v", state, err)
+				return nil, err
 			}
-			machine.states[state].buffer = machine.buffers[bufferIdx]
+			machine.states[state].buffer = buf
 			hasNonProto = true
 		case startOfMessageTag:
 		case startOfSubmessageTag:
@@ -311,11 +323,11 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 			}
 
 			if hasDataBuffer(tag, subtype) {
-				bufferIdx, err := binary.ReadUvarint(hdr)
+				buf, err := readStateBuffer(state)
 				if err != nil {
-					return nil, fmt.Errorf("reading state[%d].buffer_index: %v", state, err)
+					return nil, err
 				}
-				machine.states[state].buffer = machine.buffers[bufferIdx]
+				machine.states[state].buffer = buf
 			}
 			machine.states[state].subtype = subtype
 
@@ -340,6 +352,9 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	initState, err := binary.ReadUvarint(hdr)
 	if err != nil {
 		return nil, fmt.Errorf("reading initial_state: %v", err)
+	}
+	if initState >= numStates {
+		return nil, fmt.Errorf("invalid initial_state %d (numStates: %d)", initState, numStates)
 	}
 	machine.initial = int(initState)
 
@@ -515,7 +530,11 @@ func (m *stateMachine) execute() ([][]byte, error) {
 			trans := m.transitions[0]
 			m.transitions = m.transitions[1:]
 			offset := int(trans >> 2)
-			currentState = m.states[currentState.index+offset]
+			nextIdx := currentState.index + offset
+			if nextIdx < 0 || nextIdx >= len(m.states) {
+				return nil, fmt.Errorf("invalid transition offset %d from state %d (numStates: %d)", offset, currentState.index, len(m.states))
+			}
+			currentState = m.states[nextIdx]
 			numIters = int(trans & 3)
 			if currentState.implicit {
 				numIters++

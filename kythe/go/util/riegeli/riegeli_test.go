@@ -630,6 +630,14 @@ func TestReaderNextError(t *testing.T) {
 			wantErr: "exceeds record sizes buffer length",
 		},
 		{
+			name: "record_compressed_sizes_sign_overflow",
+			stream: buildRiegeliStream(t, &chunk{
+				Header: chunkHeader{ChunkType: recordChunkType, NumRecords: 1},
+				Data:   append([]byte{byte(noCompression)}, appendUvarints(1<<63)...),
+			}),
+			wantErr: "not enough data for CompressedSizes",
+		},
+		{
 			name: "file_metadata_oversized_header_size",
 			stream: buildRiegeliStream(t, &chunk{
 				Header: chunkHeader{ChunkType: fileMetadataChunkType},
@@ -704,6 +712,14 @@ func TestReaderNextError(t *testing.T) {
 			wantErr: "invalid num_states",
 		},
 		{
+			name: "transposed_zero_num_states",
+			stream: buildRiegeliStream(t, &chunk{
+				Header: chunkHeader{ChunkType: transposedChunkType, NumRecords: 1},
+				Data:   buildUncompressedTransposeData(appendUvarints(1, 1, 1, 1, 0), []byte{0x01}, nil),
+			}),
+			wantErr: "invalid num_states",
+		},
+		{
 			name: "transposed_next_state_signed_overflow",
 			stream: buildRiegeliStream(t, &chunk{
 				Header: chunkHeader{ChunkType: transposedChunkType, NumRecords: 1},
@@ -746,6 +762,73 @@ func TestReaderNextError(t *testing.T) {
 				),
 			}),
 			wantErr: "reading subtypes: size",
+		},
+		{
+			name: "transposed_non_proto_buffer_index_out_of_bounds",
+			stream: buildRiegeliStream(t, &chunk{
+				Header: chunkHeader{ChunkType: transposedChunkType, NumRecords: 1},
+				Data: buildUncompressedTransposeData(
+					transposeHeaderSpec{
+						bucketSizes: []uint64{1},
+						bufferSizes: []uint64{1},
+						tags:        []uint64{uint64(nonProtoTag)},
+						nexts:       []uint64{0},
+						bufferIdxs:  []uint64{5},
+					}.encode(),
+					[]byte{0x01}, nil,
+				),
+			}),
+			wantErr: "invalid state[0].buffer_index",
+		},
+		{
+			name: "transposed_proto_buffer_index_out_of_bounds",
+			stream: buildRiegeliStream(t, &chunk{
+				Header: chunkHeader{ChunkType: transposedChunkType, NumRecords: 1},
+				Data: buildUncompressedTransposeData(
+					transposeHeaderSpec{
+						bucketSizes: []uint64{1},
+						bufferSizes: []uint64{1},
+						tags:        []uint64{delimitedTag},
+						nexts:       []uint64{0},
+						bufferIdxs:  []uint64{5},
+					}.encode(),
+					[]byte{0x01}, nil,
+				),
+			}),
+			wantErr: "invalid state[0].buffer_index",
+		},
+		{
+			name: "transposed_initial_state_out_of_bounds",
+			stream: buildRiegeliStream(t, &chunk{
+				Header: chunkHeader{ChunkType: transposedChunkType, NumRecords: 1},
+				Data: buildUncompressedTransposeData(
+					transposeHeaderSpec{
+						bucketSizes: []uint64{1},
+						bufferSizes: []uint64{1},
+						tags:        []uint64{uint64(noOpTag)},
+						nexts:       []uint64{0},
+						initState:   5,
+					}.encode(),
+					[]byte{0x01}, nil,
+				),
+			}),
+			wantErr: "invalid initial_state",
+		},
+		{
+			name: "transposed_transition_offset_out_of_bounds",
+			stream: buildRiegeliStream(t, &chunk{
+				Header: chunkHeader{ChunkType: transposedChunkType, NumRecords: 1},
+				Data: buildUncompressedTransposeData(
+					transposeHeaderSpec{
+						bucketSizes: []uint64{0},
+						bufferSizes: []uint64{0},
+						tags:        []uint64{uint64(noOpTag)},
+						nexts:       []uint64{0},
+					}.encode(),
+					nil, []byte{1 << 2},
+				),
+			}),
+			wantErr: "invalid transition offset",
 		},
 		{
 			name: "transposed_mismatching_num_records",
