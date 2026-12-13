@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 )
 
 // Encoding format documentation:
@@ -31,14 +32,6 @@ import (
 // newTransposedRecordReader returns a recordReader for the given transposed
 // chunk.
 func newTransposedRecordReader(c *chunk) (recordReader, error) {
-	numRecords := c.Header.NumRecords
-	if c.Header.ChunkType == fileMetadataChunkType {
-		numRecords = 1
-	}
-	if numRecords > maxChunkRecords {
-		return nil, fmt.Errorf("record count %d exceeds limit %d", numRecords, maxChunkRecords)
-	}
-
 	r := bytes.NewReader(c.Data)
 
 	// Format of c.Data:
@@ -58,30 +51,27 @@ func newTransposedRecordReader(c *chunk) (recordReader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading header size: %v", err)
 	}
-	if headerSize > uint64(r.Len()) || headerSize > maxRiegeliAllocBytes {
-		return nil, fmt.Errorf("header size %d exceeds available bytes %d (limit %d)", headerSize, r.Len(), maxRiegeliAllocBytes)
-	}
-
-	headerBuf := make([]byte, headerSize)
-	if _, err := io.ReadFull(r, headerBuf); err != nil {
+	headerBuf, err := readBoundedBytes(r, headerSize)
+	if err != nil {
 		return nil, fmt.Errorf("reading header: %v", err)
 	}
 
-	budget := uint64(maxRiegeliAllocBytes)
 	if compression != noCompression {
-		headerBuf, err = decompress(bytes.NewReader(headerBuf), compression, budget)
+		headerBuf, err = decompress(bytes.NewReader(headerBuf), compression)
 		if err != nil {
 			return nil, fmt.Errorf("decompressing header: %v", err)
 		}
 	}
-	budget -= uint64(len(headerBuf))
 
-	machine, err := parseTransposeStateMachine(r, bytes.NewReader(headerBuf), compression, budget)
+	machine, err := parseTransposeStateMachine(r, bytes.NewReader(headerBuf), compression)
 	if err != nil {
 		return nil, err
 	}
 
-	machine.numRecords = numRecords
+	machine.numRecords = c.Header.NumRecords
+	if c.Header.ChunkType == fileMetadataChunkType {
+		machine.numRecords = 1
+	}
 
 	records, err := machine.execute()
 	if err != nil {
@@ -145,7 +135,7 @@ type stateNode struct {
 	buffer *bytes.Reader
 }
 
-func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compressionType, budget uint64) (*stateMachine, error) {
+func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compressionType) (*stateMachine, error) {
 	// - Header (hdr) format:
 	//   - Number of separately compressed buckets that data buffers are split into [num_buckets]
 	//   - Number of data buffers [num_buffers]
@@ -166,9 +156,6 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	if err != nil {
 		return nil, fmt.Errorf("reading num_buckets: %v", err)
 	}
-	if numBuckets > maxTransposeCount || numBuckets > uint64(hdr.Len()) {
-		return nil, fmt.Errorf("invalid num_buckets %d (remaining header bytes: %d, limit: %d)", numBuckets, hdr.Len(), maxTransposeCount)
-	}
 
 	// Read the number of "buffers" that are encoded with the "buckets" read from src.
 	numBuffers, err := binary.ReadUvarint(hdr)
@@ -176,8 +163,14 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 		return nil, fmt.Errorf("reading num_buffers: %v", err)
 	} else if numBuffers == 0 {
 		return nil, fmt.Errorf("too few buffers: %d", numBuffers)
-	} else if numBuffers > maxTransposeCount || numBuffers > uint64(hdr.Len()) {
-		return nil, fmt.Errorf("invalid num_buffers %d (remaining header bytes: %d, limit: %d)", numBuffers, hdr.Len(), maxTransposeCount)
+	}
+
+	// Each bucket and buffer encodes at least a 1-byte size uvarint in hdr.
+	if numBuckets > uint64(hdr.Len()) {
+		return nil, fmt.Errorf("invalid num_buckets %d (remaining header bytes: %d)", numBuckets, hdr.Len())
+	}
+	if numBuffers > uint64(hdr.Len())-numBuckets {
+		return nil, fmt.Errorf("invalid num_buffers %d (num_buckets: %d, remaining header bytes: %d)", numBuffers, numBuckets, hdr.Len())
 	}
 
 	// Read and decompress each bucket of data from `src`
@@ -187,23 +180,16 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 		if err != nil {
 			return nil, fmt.Errorf("reading bucket[%d] size: %v", i, err)
 		}
-		if size > uint64(src.Len()) || size > maxRiegeliAllocBytes {
-			return nil, fmt.Errorf("bucket[%d] size %d exceeds remaining chunk bytes %d (limit %d)", i, size, src.Len(), maxRiegeliAllocBytes)
-		}
-		if compressionType == noCompression && size > budget {
-			return nil, fmt.Errorf("bucket[%d] size %d exceeds remaining budget %d", i, size, budget)
-		}
-		b := make([]byte, size)
-		if _, err := io.ReadFull(src, b); err != nil {
+		b, err := readBoundedBytes(src, size)
+		if err != nil {
 			return nil, fmt.Errorf("reading bucket[%d]: %v", i, err)
 		}
 		if compressionType != noCompression {
-			b, err = decompress(bytes.NewReader(b), compressionType, budget)
+			b, err = decompress(bytes.NewReader(b), compressionType)
 			if err != nil {
 				return nil, fmt.Errorf("decompressing bucket[%d]: %v", i, err)
 			}
 		}
-		budget -= uint64(len(b))
 		buckets[i] = bytes.NewReader(b)
 	}
 
@@ -223,11 +209,8 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 		if bucket >= len(buckets) {
 			return nil, fmt.Errorf("reading buffer[%d]: ran out of bucket data", i)
 		}
-		if size > uint64(buckets[bucket].Len()) {
-			return nil, fmt.Errorf("reading buffer[%d] from bucket[%d]: size %d exceeds remaining bucket bytes %d", i, bucket, size, buckets[bucket].Len())
-		}
-		buf := make([]byte, size)
-		if _, err := io.ReadFull(buckets[bucket], buf); err != nil {
+		buf, err := readBoundedBytes(buckets[bucket], size)
+		if err != nil {
 			return nil, fmt.Errorf("reading buffer[%d] from bucket[%d]: %v", i, bucket, err)
 		}
 		machine.buffers[i] = bytes.NewReader(buf)
@@ -245,8 +228,9 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	if err != nil {
 		return nil, fmt.Errorf("reading num_states: %v", err)
 	}
-	if numStates == 0 || numStates > maxTransposeCount || numStates > uint64(hdr.Len())/2 {
-		return nil, fmt.Errorf("invalid num_states %d (remaining header bytes: %d, limit: %d)", numStates, hdr.Len(), maxTransposeCount)
+	// Each state encodes at least a 1-byte tag and 1-byte next-state uvarint.
+	if numStates > uint64(hdr.Len())/2 {
+		return nil, fmt.Errorf("invalid num_states %d (remaining header bytes: %d)", numStates, hdr.Len())
 	}
 	machine.states = make([]stateNode, numStates)
 
@@ -267,6 +251,7 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	}
 	for i, next := range indices {
 		if next >= numStates {
+			// Validate in uint64 before narrowing to int to avoid negative wraparound.
 			next -= numStates
 			if next >= numStates {
 				return nil, fmt.Errorf("invalid state transition: %d (numStates: %d)", next, numStates)
@@ -274,6 +259,9 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 			machine.states[i].implicit = true
 		}
 		machine.states[i].next = int(next)
+	}
+	if containsImplicitLoop(machine.states) {
+		return nil, fmt.Errorf("state machine contains an implicit loop")
 	}
 
 	// Count and read the required number of subtype bytes.
@@ -283,11 +271,8 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 			numSubtypes++
 		}
 	}
-	if numSubtypes > hdr.Len() {
-		return nil, fmt.Errorf("reading subtypes: need %d bytes, have %d", numSubtypes, hdr.Len())
-	}
-	subtypes := make([]byte, numSubtypes)
-	if _, err := io.ReadFull(hdr, subtypes); err != nil {
+	subtypes, err := readBoundedBytes(hdr, uint64(numSubtypes))
+	if err != nil {
 		return nil, fmt.Errorf("reading subtypes: %v", err)
 	}
 
@@ -307,9 +292,6 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 			if err != nil {
 				return nil, fmt.Errorf("reading state[%d].buffer_index: %v", state, err)
 			}
-			if bufferIdx >= uint64(len(machine.buffers)) {
-				return nil, fmt.Errorf("invalid state[%d].buffer_index %d (numBuffers: %d)", state, bufferIdx, len(machine.buffers))
-			}
 			machine.states[state].buffer = machine.buffers[bufferIdx]
 			hasNonProto = true
 		case startOfMessageTag:
@@ -324,9 +306,6 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 			}
 
 			if hasSubtype(tag) {
-				if subtypeIdx >= len(subtypes) {
-					return nil, fmt.Errorf("state[%d] subtype index %d out of range (numSubtypes: %d)", state, subtypeIdx, len(subtypes))
-				}
 				subtype = tagSubtype(subtypes[subtypeIdx])
 				subtypeIdx++
 			}
@@ -335,9 +314,6 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 				bufferIdx, err := binary.ReadUvarint(hdr)
 				if err != nil {
 					return nil, fmt.Errorf("reading state[%d].buffer_index: %v", state, err)
-				}
-				if bufferIdx >= uint64(len(machine.buffers)) {
-					return nil, fmt.Errorf("invalid state[%d].buffer_index %d (numBuffers: %d)", state, bufferIdx, len(machine.buffers))
 				}
 				machine.states[state].buffer = machine.buffers[bufferIdx]
 			}
@@ -365,9 +341,6 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 	if err != nil {
 		return nil, fmt.Errorf("reading initial_state: %v", err)
 	}
-	if initState >= numStates {
-		return nil, fmt.Errorf("invalid initial_state %d (numStates: %d)", initState, numStates)
-	}
 	machine.initial = int(initState)
 
 	// Ensure the full header has been read.
@@ -378,12 +351,9 @@ func parseTransposeStateMachine(src, hdr *bytes.Reader, compressionType compress
 
 	// Read/decompress the transition bytes from the tail of `src`.
 	if compressionType == noCompression {
-		if uint64(src.Len()) > budget {
-			return nil, fmt.Errorf("transitions size %d exceeds remaining budget %d", src.Len(), budget)
-		}
 		machine.transitions, err = io.ReadAll(src)
 	} else {
-		machine.transitions, err = decompress(src, compressionType, budget)
+		machine.transitions, err = decompress(src, compressionType)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("reading transitions: %v", err)
@@ -429,14 +399,11 @@ func (m *stateMachine) execute() ([][]byte, error) {
 			if err != nil {
 				return nil, fmt.Errorf("reading non-proto length: %v", err)
 			}
-			if size > uint64(currentState.buffer.Len()) {
-				return nil, fmt.Errorf("non-proto record size %d exceeds remaining buffer bytes %d", size, currentState.buffer.Len())
-			}
 			if uint64(len(records)) >= m.numRecords {
 				return nil, fmt.Errorf("too many records: more than %d", m.numRecords)
 			}
-			rec := make([]byte, size)
-			if _, err := io.ReadFull(currentState.buffer, rec); err != nil {
+			rec, err := readBoundedBytes(currentState.buffer, size)
+			if err != nil {
 				return nil, fmt.Errorf("reading non-proto: %v", err)
 			}
 			records = append(records, rec)
@@ -512,11 +479,8 @@ func (m *stateMachine) execute() ([][]byte, error) {
 					if err != nil {
 						return nil, fmt.Errorf("reading delimited string size: %v", err)
 					}
-					if size > uint64(currentState.buffer.Len()) {
-						return nil, fmt.Errorf("delimited string size %d exceeds remaining buffer bytes %d", size, currentState.buffer.Len())
-					}
-					strData := make([]byte, size)
-					if _, err := io.ReadFull(currentState.buffer, strData); err != nil {
+					strData, err := readBoundedBytes(currentState.buffer, size)
+					if err != nil {
 						return nil, fmt.Errorf("reading delimited string data: %v", err)
 					}
 
@@ -551,11 +515,7 @@ func (m *stateMachine) execute() ([][]byte, error) {
 			trans := m.transitions[0]
 			m.transitions = m.transitions[1:]
 			offset := int(trans >> 2)
-			nextIdx := currentState.index + offset
-			if nextIdx < 0 || nextIdx >= len(m.states) {
-				return nil, fmt.Errorf("invalid transition offset %d from state %d (numStates: %d)", offset, currentState.index, len(m.states))
-			}
-			currentState = m.states[nextIdx]
+			currentState = m.states[currentState.index+offset]
 			numIters = int(trans & 3)
 			if currentState.implicit {
 				numIters++
@@ -580,9 +540,7 @@ func (m *stateMachine) execute() ([][]byte, error) {
 	if uint64(len(records)) != m.numRecords {
 		return nil, fmt.Errorf("mismatching number of transposed records: found %d, expected %d", len(records), m.numRecords)
 	}
-	for i, j := 0, len(records)-1; i < j; i, j = i+1, j-1 {
-		records[i], records[j] = records[j], records[i]
-	}
+	slices.Reverse(records)
 
 	return records, nil
 }
@@ -597,4 +555,43 @@ func readVarintArray(r io.ByteReader, size int) ([]uint64, error) {
 		ns[i] = n
 	}
 	return ns, nil
+}
+
+// containsImplicitLoop reports whether states contains a cycle of implicit
+// transitions.
+func containsImplicitLoop(states []stateNode) bool {
+	visited := make([]int, len(states))
+	runID := 1
+	for i := range states {
+		if visited[i] != 0 {
+			continue
+		}
+		j := i
+		visited[j] = runID
+		for states[j].implicit {
+			j = states[j].next
+			if visited[j] == runID {
+				return true
+			}
+			if visited[j] != 0 {
+				break
+			}
+			visited[j] = runID
+		}
+		runID++
+	}
+	return false
+}
+
+// readBoundedBytes reads exactly size bytes from r after verifying that r has
+// at least size unread bytes remaining.
+func readBoundedBytes(r *bytes.Reader, size uint64) ([]byte, error) {
+	if size > uint64(r.Len()) {
+		return nil, fmt.Errorf("size %d exceeds remaining bytes %d", size, r.Len())
+	}
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }

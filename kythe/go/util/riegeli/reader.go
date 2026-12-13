@@ -244,10 +244,6 @@ func (r *fixedRecordReader) Seek(index int) {
 }
 
 func newRecordChunkReader(c *chunk) (recordReader, error) {
-	if c.Header.NumRecords > maxChunkRecords {
-		return nil, fmt.Errorf("record count %d exceeds limit %d", c.Header.NumRecords, maxChunkRecords)
-	}
-
 	rec, err := decodeRecordChunk(c)
 	if err != nil {
 		return nil, fmt.Errorf("decoding record chunk: %v", err)
@@ -258,14 +254,12 @@ func newRecordChunkReader(c *chunk) (recordReader, error) {
 
 	// Decode sizes/values, if necessary
 	if rec.CompressionType != noCompression {
-		budget := uint64(maxRiegeliAllocBytes)
-		sizesBuf, err = decompress(bytes.NewReader(rec.CompressedSizes), rec.CompressionType, budget)
+		sizesBuf, err = decompress(bytes.NewReader(rec.CompressedSizes), rec.CompressionType)
 		if err != nil {
 			return nil, fmt.Errorf("error decompressing record sizes: %v", err)
 		}
-		budget -= uint64(len(sizesBuf))
 
-		valsBuf, err = decompress(bytes.NewReader(rec.CompressedValues), rec.CompressionType, budget)
+		valsBuf, err = decompress(bytes.NewReader(rec.CompressedValues), rec.CompressionType)
 		if err != nil {
 			return nil, fmt.Errorf("error decompressing record values: %v", err)
 		}
@@ -273,6 +267,8 @@ func newRecordChunkReader(c *chunk) (recordReader, error) {
 		return nil, fmt.Errorf("bad uncompressed DecodedDataSize: %d vs %d", len(valsBuf), c.Header.DecodedDataSize)
 	}
 
+	// Each record size in sizesBuf is a uvarint of at least 1 byte, so a valid
+	// chunk cannot declare more records than len(sizesBuf).
 	if c.Header.NumRecords > uint64(len(sizesBuf)) {
 		return nil, fmt.Errorf("record count %d exceeds record sizes buffer length %d", c.Header.NumRecords, len(sizesBuf))
 	}
@@ -432,9 +428,6 @@ func (c *chunkReader) Next() (*chunk, int64, error) {
 	} else if err != nil {
 		return nil, 0, fmt.Errorf("reading chunk header: %v", err)
 	}
-	if h.DataSize > maxRiegeliAllocBytes {
-		return nil, 0, fmt.Errorf("chunk data size %d exceeds limit %d", h.DataSize, maxRiegeliAllocBytes)
-	}
 	data, err := readExact(c.r, h.DataSize)
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading chunk data: %v", err)
@@ -511,8 +504,7 @@ func decodeRecordChunk(c *chunk) (*recordChunk, error) {
 		return nil, fmt.Errorf("error reading CompressedSizesSize: %v", err)
 	}
 	i, _ := r.Seek(0, io.SeekCurrent)
-	leftover := len(c.Data) - int(i)
-	if css > uint64(leftover) {
+	if leftover := len(c.Data[i:]); leftover < int(css) {
 		return nil, fmt.Errorf("not enough data for CompressedSizes: %d < %d", leftover, css)
 	}
 	valsStart := i + int64(css)
