@@ -267,6 +267,12 @@ func newRecordChunkReader(c *chunk) (recordReader, error) {
 		return nil, fmt.Errorf("bad uncompressed DecodedDataSize: %d vs %d", len(valsBuf), c.Header.DecodedDataSize)
 	}
 
+	// Each record size in sizesBuf is a uvarint of at least 1 byte, so a valid
+	// chunk cannot declare more records than len(sizesBuf).
+	if c.Header.NumRecords > uint64(len(sizesBuf)) {
+		return nil, fmt.Errorf("record count %d exceeds record sizes buffer length %d", c.Header.NumRecords, len(sizesBuf))
+	}
+
 	sizes := bytes.NewReader(sizesBuf)
 	records := make([][]byte, 0, c.Header.NumRecords)
 	for i := 0; i < int(c.Header.NumRecords); i++ {
@@ -422,11 +428,9 @@ func (c *chunkReader) Next() (*chunk, int64, error) {
 	} else if err != nil {
 		return nil, 0, fmt.Errorf("reading chunk header: %v", err)
 	}
-	data := make([]byte, h.DataSize)
-	if h.DataSize > 0 {
-		if _, err := io.ReadFull(c.r, data); err != nil {
-			return nil, 0, fmt.Errorf("reading chunk data: %v", err)
-		}
+	data, err := readExact(c.r, h.DataSize)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading chunk data: %v", err)
 	}
 	if hash, expected := hashBytes(data), binary.LittleEndian.Uint64(h.DataHash[:]); hash != expected {
 		err = fmt.Errorf("chunk hash mismatch: 0x%x vs 0x%x", hash, expected)

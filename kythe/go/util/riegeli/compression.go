@@ -22,11 +22,41 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"math"
 
 	"github.com/DataDog/zstd"
 	"github.com/golang/snappy"
 	"github.com/google/brotli/go/cbrotli"
 )
+
+// initialReadCap bounds the initial buffer capacity when reading chunks or
+// compressed streams incrementally before EOF is observed.
+const initialReadCap = 64 << 10
+
+// readExact incrementally reads exactly size bytes from r, capping the initial
+// buffer capacity at initialReadCap so truncated headers cannot trigger large
+// upfront allocations.
+func readExact(r io.Reader, size uint64) ([]byte, error) {
+	if size == 0 {
+		return []byte{}, nil
+	}
+	if size > math.MaxInt {
+		return nil, fmt.Errorf("read size %d exceeds maximum int", size)
+	}
+	initCap := min(size, initialReadCap)
+	buf := bytes.NewBuffer(make([]byte, 0, int(initCap)))
+	n, err := io.CopyN(buf, r, int64(size))
+	if err != nil {
+		if err == io.EOF {
+			if n == 0 {
+				return nil, io.EOF
+			}
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
 
 func decompress(r byteReader, c compressionType) ([]byte, error) {
 	size, err := binary.ReadUvarint(r)
@@ -46,13 +76,27 @@ func decompress(r byteReader, c compressionType) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Verify Snappy's internal uncompressed length before decoding:
+		// snappy.Decode allocates dLen bytes upfront if dLen exceeds len(dst).
+		dLen, err := snappy.DecodedLen(all)
+		if err != nil {
+			return nil, fmt.Errorf("reading snappy decoded length: %v", err)
+		}
+		if dLen < 0 || uint64(dLen) != size {
+			return nil, fmt.Errorf("snappy decoded length %d does not match declared size %d", dLen, size)
+		}
+		// Raw Snappy blocks expand by at most 64/3 (tagCopy2 emits at most 64 bytes
+		// per 3 input bytes); reject impossible declared lengths before allocating.
+		if maxDecoded := (uint64(len(all)) * 64) / 3; uint64(dLen) > maxDecoded {
+			return nil, fmt.Errorf("snappy decoded length %d exceeds maximum possible expansion %d", dLen, maxDecoded)
+		}
 		return snappy.Decode(make([]byte, size), all)
 	default:
 		return nil, fmt.Errorf("unsupported compression_type: '%s'", []byte{byte(c)})
 	}
 
-	decoded := make([]byte, size)
-	if _, err := io.ReadFull(rd, decoded); err != nil {
+	decoded, err := readExact(rd, size)
+	if err != nil {
 		rd.Close()
 		return nil, err
 	}
