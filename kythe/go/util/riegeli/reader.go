@@ -504,7 +504,9 @@ func decodeRecordChunk(c *chunk) (*recordChunk, error) {
 		return nil, fmt.Errorf("error reading CompressedSizesSize: %v", err)
 	}
 	i, _ := r.Seek(0, io.SeekCurrent)
-	if leftover := len(c.Data[i:]); leftover < int(css) {
+	// Compare unsigned to avoid uint64-to-int sign overflow when css >= 1<<63.
+	leftover := len(c.Data) - int(i)
+	if css > uint64(leftover) {
 		return nil, fmt.Errorf("not enough data for CompressedSizes: %d < %d", leftover, css)
 	}
 	valsStart := i + int64(css)
