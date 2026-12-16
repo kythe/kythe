@@ -204,8 +204,8 @@ func ConvertFilters(filters []string) []*regexp.Regexp {
 
 var (
 	filterOpsRE = regexp.MustCompile("[*][*]|[*?]")
-	matchesAll  = regexp.MustCompile(".*")
 	starRunRE   = regexp.MustCompile("[*]{3,}")
+	matchesAll  = regexp.MustCompile(".*")
 )
 
 const (

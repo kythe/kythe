@@ -66,6 +66,9 @@ type ColumnarTable struct{ keyvalue.DB }
 
 // Nodes implements part of the graph.Service interface.
 func (c *ColumnarTable) Nodes(ctx context.Context, req *gpb.NodesRequest) (*gpb.NodesReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	reply := &gpb.NodesReply{Nodes: make(map[string]*cpb.NodeInfo, len(req.Ticket))}
 
 	filters := req.Filter
@@ -220,6 +223,9 @@ func (c *ColumnarTable) processTicket(ctx context.Context, ticket string, patter
 
 // Edges implements part of the graph.Service interface.
 func (c *ColumnarTable) Edges(ctx context.Context, req *gpb.EdgesRequest) (*gpb.EdgesReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	// TODO(schroederc): implement edge paging
 	reply := &gpb.EdgesReply{
 		EdgeSets: make(map[string]*gpb.EdgeSet, len(req.Ticket)),

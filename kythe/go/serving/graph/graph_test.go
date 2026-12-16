@@ -18,8 +18,11 @@ package graph
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
+	"kythe.io/kythe/go/services/xrefs"
 	"kythe.io/kythe/go/storage/table"
 	"kythe.io/kythe/go/test/testutil"
 	"kythe.io/kythe/go/util/kytheuri"
@@ -28,6 +31,8 @@ import (
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	cpb "kythe.io/kythe/proto/common_go_proto"
@@ -562,3 +567,71 @@ func (t testProtoTable) LookupValues(_ context.Context, key []byte, m proto.Mess
 func (t testProtoTable) Buffered() table.BufferedProto { panic("UNIMPLEMENTED") }
 
 func (t testProtoTable) Close(context.Context) error { return nil }
+
+func TestTableNodesInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *gpb.NodesRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &gpb.NodesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &gpb.NodesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := (&testTable{}).Construct(t)
+			_, err := tbl.Nodes(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Nodes() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
+	}
+}
+
+func TestTableEdgesInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *gpb.EdgesRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &gpb.EdgesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &gpb.EdgesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := (&testTable{}).Construct(t)
+			_, err := tbl.Edges(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Edges() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
+	}
+}

@@ -40,6 +40,7 @@ go_test(
     library = ":graph",
     visibility = ["//visibility:private"],
     deps = [
+        "//kythe/go/services/xrefs",
         "//kythe/go/storage/table",
         "//kythe/go/test/testutil",
         "//kythe/go/util/kytheuri",
@@ -47,6 +48,8 @@ go_test(
         "//kythe/proto:graph_go_proto",
         "//kythe/proto:serving_go_proto",
         "@org_bitbucket_creachadair_stringset//:stringset",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
         "@org_golang_google_protobuf//proto",
         "@org_golang_x_text//encoding",
         "@org_golang_x_text//encoding/unicode",
@@ -62,6 +65,7 @@ go_test(
     visibility = ["//visibility:private"],
     deps = [
         "//kythe/go/services/graph",
+        "//kythe/go/services/xrefs",
         "//kythe/go/serving/graph/columnar",
         "//kythe/go/storage/inmemory",
         "//kythe/go/storage/keyvalue",
@@ -75,5 +79,7 @@ go_test(
         "//kythe/proto:graph_serving_go_proto",
         "//kythe/proto:schema_go_proto",
         "//kythe/proto:storage_go_proto",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )

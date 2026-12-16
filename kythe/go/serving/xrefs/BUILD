@@ -92,5 +92,7 @@ go_test(
         "//kythe/proto:storage_go_proto",
         "//kythe/proto:xref_go_proto",
         "//kythe/proto:xref_serving_go_proto",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )

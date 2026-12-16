@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"kythe.io/kythe/go/services/web"
+	"kythe.io/kythe/go/services/xrefs"
 	"kythe.io/kythe/go/util/log"
 
 	cpb "kythe.io/kythe/proto/common_go_proto"
@@ -102,8 +103,8 @@ func AllEdges(ctx context.Context, es Service, req *gpb.EdgesRequest) (*gpb.Edge
 	return reply, err
 }
 
-// BoundedRequests guards against requests for more tickets than allowed per
-// the MaxTickets configuration.
+// BoundedRequests guards against requests that exceed per-request ticket or
+// filter limits.
 type BoundedRequests struct {
 	MaxTickets int
 	Service
@@ -114,6 +115,9 @@ func (b BoundedRequests) Nodes(ctx context.Context, req *gpb.NodesRequest) (*gpb
 	if len(req.Ticket) > b.MaxTickets {
 		return nil, fmt.Errorf("too many tickets requested: %d (max %d)", len(req.Ticket), b.MaxTickets)
 	}
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	return b.Service.Nodes(ctx, req)
 }
 
@@ -121,6 +125,9 @@ func (b BoundedRequests) Nodes(ctx context.Context, req *gpb.NodesRequest) (*gpb
 func (b BoundedRequests) Edges(ctx context.Context, req *gpb.EdgesRequest) (*gpb.EdgesReply, error) {
 	if len(req.Ticket) > b.MaxTickets {
 		return nil, fmt.Errorf("too many tickets requested: %d (max %d)", len(req.Ticket), b.MaxTickets)
+	}
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
 	}
 	return b.Service.Edges(ctx, req)
 }
