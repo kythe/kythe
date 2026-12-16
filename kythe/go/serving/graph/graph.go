@@ -142,6 +142,9 @@ type Table struct{ staticLookupTables }
 
 // Nodes implements part of the graph Service interface.
 func (t *Table) Nodes(ctx context.Context, req *gpb.NodesRequest) (*gpb.NodesReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	tickets, err := xrefs.FixTickets(req.Ticket)
 	if err != nil {
 		return nil, err
@@ -182,6 +185,9 @@ func (t *Table) Nodes(ctx context.Context, req *gpb.NodesRequest) (*gpb.NodesRep
 
 // Edges implements part of the graph Service interface.
 func (t *Table) Edges(ctx context.Context, req *gpb.EdgesRequest) (*gpb.EdgesReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	tickets, err := xrefs.FixTickets(req.Ticket)
 	if err != nil {
 		return nil, err

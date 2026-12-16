@@ -18,6 +18,8 @@ package xrefs
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"kythe.io/kythe/go/services/xrefs"
@@ -27,6 +29,9 @@ import (
 	"kythe.io/kythe/go/util/compare"
 	"kythe.io/kythe/go/util/kytheuri"
 	"kythe.io/kythe/go/util/schema/facts"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	cpb "kythe.io/kythe/proto/common_go_proto"
 	scpb "kythe.io/kythe/proto/schema_go_proto"
@@ -758,5 +763,73 @@ func makeXRefTestCase(ctx context.Context, xs xrefs.Service, req *xpb.CrossRefer
 		if diff := compare.ProtoDiff(expected, reply); diff != "" {
 			t.Fatalf("CrossReferencesReply differences: (- expected; + found)\n%s", diff)
 		}
+	}
+}
+
+func TestColumnarTableDecorationsInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *xpb.DecorationsRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &xpb.DecorationsRequest{
+				Location: &xpb.Location{Ticket: "kythe:?path=foo"},
+				Filter:   []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &xpb.DecorationsRequest{
+				Location: &xpb.Location{Ticket: "kythe:?path=foo"},
+				Filter:   slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := NewColumnarTable(inmemory.NewKeyValueDB())
+			_, err := tbl.Decorations(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Decorations() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
+	}
+}
+
+func TestColumnarTableCrossReferencesInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *xpb.CrossReferencesRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &xpb.CrossReferencesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &xpb.CrossReferencesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := NewColumnarTable(inmemory.NewKeyValueDB())
+			_, err := tbl.CrossReferences(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("CrossReferences() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
 	}
 }

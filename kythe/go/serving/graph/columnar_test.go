@@ -18,9 +18,12 @@ package graph
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"kythe.io/kythe/go/services/graph"
+	"kythe.io/kythe/go/services/xrefs"
 	"kythe.io/kythe/go/serving/graph/columnar"
 	"kythe.io/kythe/go/storage/inmemory"
 	"kythe.io/kythe/go/storage/keyvalue"
@@ -29,6 +32,9 @@ import (
 	"kythe.io/kythe/go/util/schema/edges"
 	"kythe.io/kythe/go/util/schema/facts"
 	kinds "kythe.io/kythe/go/util/schema/nodes"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	cpb "kythe.io/kythe/proto/common_go_proto"
 	gpb "kythe.io/kythe/proto/graph_go_proto"
@@ -417,5 +423,73 @@ func makeNodesTestCase(ctx context.Context, gs graph.Service, req *gpb.NodesRequ
 		if diff := compare.ProtoDiff(expected, reply); diff != "" {
 			t.Fatalf("NodesReply differences: (- expected; + found)\n%s", diff)
 		}
+	}
+}
+
+func TestColumnarTableNodesInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *gpb.NodesRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &gpb.NodesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &gpb.NodesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := NewColumnarTable(inmemory.NewKeyValueDB())
+			_, err := tbl.Nodes(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Nodes() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
+	}
+}
+
+func TestColumnarTableEdgesInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *gpb.EdgesRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &gpb.EdgesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &gpb.EdgesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := NewColumnarTable(inmemory.NewKeyValueDB())
+			_, err := tbl.Edges(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Edges() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
 	}
 }

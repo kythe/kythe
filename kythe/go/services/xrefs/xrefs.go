@@ -188,7 +188,8 @@ func IsSpeculative(edgeKind string) bool {
 	return edgeKind == internalCallerKindOverride || strings.HasSuffix(edgeKind, "/thunk")
 }
 
-// ConvertFilters converts each filter glob into an equivalent regexp.
+// ConvertFilters converts each filter glob into an equivalent regexp. Callers
+// handling untrusted requests should validate filters with ValidateFilters first.
 func ConvertFilters(filters []string) []*regexp.Regexp {
 	var patterns []*regexp.Regexp
 	for _, filter := range filters {
@@ -203,33 +204,61 @@ func ConvertFilters(filters []string) []*regexp.Regexp {
 
 var (
 	filterOpsRE = regexp.MustCompile("[*][*]|[*?]")
+	starRunRE   = regexp.MustCompile("[*]{3,}")
 	matchesAll  = regexp.MustCompile(".*")
 )
 
+const (
+	// MaxFilterCount bounds the number of fact-name filter globs per request.
+	// Together with MaxFilterGlobBytes, combined filter input per request is
+	// bounded to 8 KiB, with >10x headroom above Kythe's standard fact set and
+	// observed RPC traffic.
+	MaxFilterCount = 32
+	// MaxFilterGlobBytes bounds a single fact-name filter glob to 256 bytes.
+	MaxFilterGlobBytes = 256
+)
+
+// ValidateFilters checks that fact-name filter globs stay within per-request limits.
+func ValidateFilters(filters []string) error {
+	if len(filters) > MaxFilterCount {
+		return status.Errorf(codes.InvalidArgument, "too many filters requested: %d (max %d)", len(filters), MaxFilterCount)
+	}
+	for i, f := range filters {
+		if len(f) > MaxFilterGlobBytes {
+			return status.Errorf(codes.InvalidArgument, "filter[%d] too large: %d bytes (max %d)", i, len(f), MaxFilterGlobBytes)
+		}
+	}
+	return nil
+}
+
 func filterToRegexp(pattern string) *regexp.Regexp {
+	// Treat a run of three or more '*' as "**".
+	pattern = starRunRE.ReplaceAllString(pattern, "**")
 	if pattern == "**" {
 		return matchesAll
 	}
-	var re string
+	var re strings.Builder
+	re.Grow(len(pattern))
 	for {
 		loc := filterOpsRE.FindStringIndex(pattern)
 		if loc == nil {
 			break
 		}
-		re += regexp.QuoteMeta(pattern[:loc[0]])
+		re.WriteString(regexp.QuoteMeta(pattern[:loc[0]]))
 		switch pattern[loc[0]:loc[1]] {
 		case "**":
-			re += ".*"
+			re.WriteString(".*")
 		case "*":
-			re += "[^/]*"
+			re.WriteString("[^/]*")
 		case "?":
-			re += "[^/]"
+			re.WriteString("[^/]")
 		default:
 			log.Fatal("Unknown filter operator: " + pattern[loc[0]:loc[1]])
 		}
 		pattern = pattern[loc[1]:]
 	}
-	return regexp.MustCompile(re + regexp.QuoteMeta(pattern))
+	re.WriteString(regexp.QuoteMeta(pattern))
+	return regexp.MustCompile(re.String())
 }
 
 // MatchesAny reports whether if str matches any of the patterns
@@ -242,17 +271,28 @@ func MatchesAny(str string, patterns []*regexp.Regexp) bool {
 	return false
 }
 
-// BoundedRequests guards against requests for more tickets than allowed per
-// the MaxTickets configuration.
+// BoundedRequests guards against requests that exceed per-request ticket or
+// filter limits.
 type BoundedRequests struct {
 	MaxTickets int
 	Service
+}
+
+// Decorations implements part of the Service interface.
+func (b BoundedRequests) Decorations(ctx context.Context, req *xpb.DecorationsRequest) (*xpb.DecorationsReply, error) {
+	if err := ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
+	return b.Service.Decorations(ctx, req)
 }
 
 // CrossReferences implements part of the Service interface.
 func (b BoundedRequests) CrossReferences(ctx context.Context, req *xpb.CrossReferencesRequest) (*xpb.CrossReferencesReply, error) {
 	if len(req.Ticket) > b.MaxTickets {
 		return nil, status.Errorf(codes.InvalidArgument, "too many tickets requested: %d (max %d)", len(req.Ticket), b.MaxTickets)
+	}
+	if err := ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
 	}
 	return b.Service.CrossReferences(ctx, req)
 }
@@ -261,6 +301,9 @@ func (b BoundedRequests) CrossReferences(ctx context.Context, req *xpb.CrossRefe
 func (b BoundedRequests) Documentation(ctx context.Context, req *xpb.DocumentationRequest) (*xpb.DocumentationReply, error) {
 	if len(req.Ticket) > b.MaxTickets {
 		return nil, status.Errorf(codes.InvalidArgument, "too many tickets requested: %d (max %d)", len(req.Ticket), b.MaxTickets)
+	}
+	if err := ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
 	}
 	return b.Service.Documentation(ctx, req)
 }

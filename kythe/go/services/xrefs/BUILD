@@ -25,5 +25,10 @@ go_test(
     srcs = ["xrefs_test.go"],
     library = ":xrefs",
     visibility = ["//visibility:private"],
-    deps = ["//kythe/go/util/schema/facts"],
+    deps = [
+        "//kythe/go/util/schema/facts",
+        "//kythe/proto:xref_go_proto",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+    ],
 )

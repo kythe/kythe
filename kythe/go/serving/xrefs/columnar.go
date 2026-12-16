@@ -76,6 +76,9 @@ type ColumnarTable struct {
 
 // Decorations implements part of the xrefs.Service interface.
 func (c *ColumnarTable) Decorations(ctx context.Context, req *xpb.DecorationsRequest) (*xpb.DecorationsReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	ticket, err := kytheuri.Fix(req.GetLocation().Ticket)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid ticket %q: %v", req.GetLocation().Ticket, err)
@@ -322,6 +325,9 @@ func addXRefNode(reply *xpb.CrossReferencesReply, patterns []*regexp.Regexp, n *
 
 // CrossReferences implements part of the xrefs.Service interface.
 func (c *ColumnarTable) CrossReferences(ctx context.Context, req *xpb.CrossReferencesRequest) (*xpb.CrossReferencesReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	reply := &xpb.CrossReferencesReply{
 		CrossReferences: make(map[string]*xpb.CrossReferencesReply_CrossReferenceSet),
 	}
