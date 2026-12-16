@@ -326,6 +326,9 @@ func corpusPathTicket(cp *cpb.CorpusPath) string { return kytheuri.FromCorpusPat
 
 // Decorations implements part of the xrefs Service interface.
 func (t *Table) Decorations(ctx context.Context, req *xpb.DecorationsRequest) (*xpb.DecorationsReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	if req.GetLocation() == nil || req.GetLocation().Ticket == "" {
 		return nil, status.Error(codes.InvalidArgument, "missing location")
 	}
@@ -701,6 +704,9 @@ func (c xrefCategory) AddCount(reply *xpb.CrossReferencesReply, idx *srvpb.Paged
 
 // CrossReferences implements part of the xrefs.Service interface.
 func (t *Table) CrossReferences(ctx context.Context, req *xpb.CrossReferencesRequest) (*xpb.CrossReferencesReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	tickets, err := xrefs.FixTickets(req.Ticket)
 	if err != nil {
 		return nil, err
@@ -1639,6 +1645,9 @@ func (t *Table) lookupDocument(ctx context.Context, ticket string) (*srvpb.Docum
 
 // Documentation implements part of the xrefs Service interface.
 func (t *Table) Documentation(ctx context.Context, req *xpb.DocumentationRequest) (*xpb.DocumentationReply, error) {
+	if err := xrefs.ValidateFilters(req.GetFilter()); err != nil {
+		return nil, err
+	}
 	tickets, err := xrefs.FixTickets(req.Ticket)
 	if err != nil {
 		return nil, err

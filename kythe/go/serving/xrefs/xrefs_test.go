@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3773,6 +3774,112 @@ func TestCrossReferences_InvalidPageToken(t *testing.T) {
 			})
 			if got := status.Code(err); got != codes.InvalidArgument {
 				t.Errorf("CrossReferences(PageToken=%q): got status code %v (err=%v), want %v", tc.pageToken, got, err, codes.InvalidArgument)
+			}
+		})
+	}
+}
+
+func TestTableDecorationsInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *xpb.DecorationsRequest
+	}{
+		{
+			name: "nil_request",
+			req:  nil,
+		},
+		{
+			name: "glob_too_large",
+			req: &xpb.DecorationsRequest{
+				Location: &xpb.Location{Ticket: "kythe:?path=foo"},
+				Filter:   []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &xpb.DecorationsRequest{
+				Location: &xpb.Location{Ticket: "kythe:?path=foo"},
+				Filter:   slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := (&testTable{}).Construct(t)
+			_, err := tbl.Decorations(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Decorations() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
+	}
+}
+
+func TestTableCrossReferencesInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *xpb.CrossReferencesRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &xpb.CrossReferencesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &xpb.CrossReferencesRequest{
+				Ticket: []string{"kythe:#sig"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := (&testTable{}).Construct(t)
+			_, err := tbl.CrossReferences(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("CrossReferences() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
+			}
+		})
+	}
+}
+
+func TestTableDocumentationInvalidFilters(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		req  *xpb.DocumentationRequest
+	}{
+		{
+			name: "glob_too_large",
+			req: &xpb.DocumentationRequest{
+				Ticket: []string{"kythe:#doc"},
+				Filter: []string{strings.Repeat("?", xrefs.MaxFilterGlobBytes+1)},
+			},
+		},
+		{
+			name: "too_many_filters",
+			req: &xpb.DocumentationRequest{
+				Ticket: []string{"kythe:#doc"},
+				Filter: slices.Repeat([]string{"/kythe/node/kind"}, xrefs.MaxFilterCount+1),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tbl := (&testTable{}).Construct(t)
+			_, err := tbl.Documentation(t.Context(), tc.req)
+			if got := status.Code(err); got != codes.InvalidArgument {
+				t.Errorf("Documentation() error = %v (code %v), want code %v", err, got, codes.InvalidArgument)
 			}
 		})
 	}
